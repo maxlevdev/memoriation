@@ -1,0 +1,7 @@
+bin/
+bin-asan/
+build/
+build-asan/
+*.mnemo
+*.mnemo.tmp.*
+__pycache__/
