@@ -7,6 +7,7 @@
 // Everything below runs on one thread, so commands need no locking.
 #pragma once
 
+#include <deque>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -20,7 +21,7 @@
 
 namespace mnemo {
 
-constexpr const char* kMnemoVersion = "0.1.0";
+constexpr const char* kMnemoVersion = "0.3.0";
 
 struct SaveRule {
   i64 seconds;
@@ -34,6 +35,7 @@ struct Config {
   std::string dbfile = "dump.mnemo";
   std::vector<SaveRule> save_rules;  // e.g. {60, 1000}: save if >=1000 changes in 60 s
   int maxclients = 10000;
+  std::size_t max_commands_per_event = 128;
   std::string requirepass;
   LogLevel loglevel = LogLevel::Notice;
 };
@@ -44,6 +46,7 @@ struct Stats {
   u64 commands = 0;
   u64 bytes_in = 0;
   u64 bytes_out = 0;
+  u64 input_yields = 0;  // times a client yielded after exhausting its command quantum
 };
 
 struct Client {
@@ -62,6 +65,8 @@ struct Client {
   bool closing = false;           // torn down as soon as no operation is in flight
   bool close_after_reply = false; // flush pending replies, then close
   bool paused = false;            // output backlog: stop reading until it drains
+  bool input_yielded = false;     // buffered commands remain; do not arm recv into the buffer
+  bool deferred_input_queued = false;  // membership in Server::deferred_input_
   bool authed = false;
 
   std::string name;
@@ -103,6 +108,8 @@ class Server {
   void on_send(Client* c, int res);
 
   void process_input(Client* c);
+  void queue_deferred_input(Client* c);
+  void service_deferred_input();
   void execute(Client* c);
   // Returns false if the client was destroyed (it must not be touched afterwards).
   bool flush_output(Client* c);
@@ -126,6 +133,7 @@ class Server {
   Stats stats_;
   std::unique_ptr<IoBackend> backend_;
   std::unordered_set<Client*> clients_;
+  std::deque<Client*> deferred_input_;  // bounded cooperative continuation queue
   std::vector<std::string_view> argv_;  // reused for every parsed request
 
   int listen_fd_ = -1;

@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y make python3
+      - name: Build and test
+        run: make clean && make CXX=${{ matrix.compiler }} -j2 test
+      - name: Sanitizer build and tests
+        if: matrix.compiler == 'clang++'
+        run: make clean && make CXX=clang++ asan-test

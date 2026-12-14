@@ -42,7 +42,10 @@ class ByteBuf {
       if (cap_ - w_ >= n) return d_ + w_;
     }
     std::size_t ncap = cap_ ? cap_ : kInitial;
-    while (ncap - w_ < n) ncap *= 2;
+    while (ncap - w_ < n) {
+      if (ncap > static_cast<std::size_t>(-1) / 2) throw std::bad_alloc();
+      ncap *= 2;
+    }
     void* nd = std::realloc(d_, ncap);
     if (!nd) throw std::bad_alloc();
     d_ = static_cast<char*>(nd);

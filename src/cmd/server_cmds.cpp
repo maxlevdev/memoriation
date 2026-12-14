@@ -88,6 +88,7 @@ void cmd_config(CmdCtx& c) {
         {"bind", cfg.bind},
         {"dbfilename", cfg.dbfile},
         {"maxclients", std::to_string(cfg.maxclients)},
+        {"max-commands-per-event", std::to_string(cfg.max_commands_per_event)},
         {"databases", "1"},
         {"appendonly", "no"},
         {"save", save},
@@ -107,7 +108,7 @@ void cmd_config(CmdCtx& c) {
     }
   } else if (ieq(c[1], "RESETSTAT") && c.argc() == 2) {
     Stats& s = c.srv.stats();
-    s.commands = s.bytes_in = s.bytes_out = s.connections = s.rejected = 0;
+    s.commands = s.bytes_in = s.bytes_out = s.connections = s.rejected = s.input_yields = 0;
     c.db.hits = c.db.misses = c.db.expired_total = 0;
     add_ok(c.out);
   } else {

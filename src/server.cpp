@@ -24,6 +24,7 @@ namespace mnemo {
 namespace {
 
 constexpr i64 kCronMs = 100;                         // 10 Hz housekeeping
+constexpr std::size_t kMaxDeferredClientsPerLoop = 64;  // bound continuation work per turn
 constexpr std::size_t kReadChunk = 16 * 1024;
 constexpr std::size_t kMaxReadStep = 1024 * 1024;
 constexpr std::size_t kMaxQueryBuf = 1024ull * 1024 * 1024;   // per-client input cap
@@ -195,7 +196,7 @@ bool Server::start(std::string* err) {
   start_ms_ = mono_ms();
   now_ms_ = wall_ms();
   ops_sample_ms_ = start_ms_;
-  log_msg(LogLevel::Notice, "mnemo %s ready on %s:%d (io backend: %s, pid %d)", kMnemoVersion,
+  log_msg(LogLevel::Notice, "memoriation %s ready on %s:%d (io backend: %s, pid %d)", kMnemoVersion,
           cfg_.bind.c_str(), cfg_.port, backend_->name(), static_cast<int>(getpid()));
   return true;
 }
@@ -208,6 +209,7 @@ void Server::run() {
   while (!stop_ && !g_stop_signal) {
     i64 wait_ms = next_cron_ms_ - mono_ms();
     if (wait_ms < 0) wait_ms = 0;
+    if (!deferred_input_.empty()) wait_ms = 0;  // poll sockets between bounded continuation batches
     int n = backend_->wait(comps, 256, static_cast<int>(wait_ms));
     if (n < 0) {
       log_msg(LogLevel::Warning, "I/O backend failed, shutting down");
@@ -215,6 +217,7 @@ void Server::run() {
     }
     now_ms_ = wall_ms();
     for (int i = 0; i < n; ++i) dispatch(comps[i]);
+    service_deferred_input();
     if (mono_ms() >= next_cron_ms_) {
       cron();
       next_cron_ms_ = mono_ms() + kCronMs;
@@ -264,7 +267,7 @@ void Server::on_accept(int res) {
 // ---- per-client I/O ---------------------------------------------------------------
 
 void Server::arm_recv(Client* c) {
-  if (c->closing || c->recv_inflight || c->paused || c->close_after_reply) return;
+  if (c->closing || c->recv_inflight || c->paused || c->input_yielded || c->close_after_reply) return;
   if (c->rbuf.readable() > kMaxQueryBuf) {
     add_error(c->out, "ERR Protocol error: query buffer limit exceeded");
     c->close_after_reply = true;
@@ -293,6 +296,7 @@ void Server::on_recv(Client* c, int res) {
   stats_.bytes_in += static_cast<u64>(res);
   c->last_ms = now_ms_;
   process_input(c);
+  if (c->input_yielded) queue_deferred_input(c);
   if (pending_out(c) > kOutHardBytes) {
     log_msg(LogLevel::Warning, "client %llu: output buffer limit exceeded, closing",
             static_cast<unsigned long long>(c->id));
@@ -336,9 +340,21 @@ void Server::on_send(Client* c, int res) {
     c->send_off = 0;
     if (c->sending.capacity() > (1u << 20)) std::string().swap(c->sending);
   }
-  if (c->paused && pending_out(c) < kOutResumeBytes) {
-    c->paused = false;
-    process_input(c);  // commands may already be sitting in the input buffer
+  if (pending_out(c) < kOutResumeBytes) {
+    if (c->paused) c->paused = false;
+    // Resume buffered work only below the low-water mark. Yielded clients are
+    // placed on the cooperative queue; ordinary paused clients get one pass.
+    if (c->rbuf.readable() > 0 && !c->recv_inflight) {
+      if (c->input_yielded) queue_deferred_input(c);
+      else process_input(c);
+      if (c->input_yielded) queue_deferred_input(c);
+    }
+  }
+  if (pending_out(c) > kOutHardBytes) {
+    log_msg(LogLevel::Warning, "client %llu: output buffer limit exceeded, closing",
+            static_cast<unsigned long long>(c->id));
+    close_client(c);
+    return;
   }
   if (!flush_output(c)) return;
   arm_recv(c);
@@ -355,6 +371,11 @@ bool Server::close_client(Client* c) {
 
 bool Server::maybe_free(Client* c) {
   if (!c->closing || c->recv_inflight || c->send_inflight) return false;
+  if (c->deferred_input_queued) {
+    auto it = std::find(deferred_input_.begin(), deferred_input_.end(), c);
+    if (it != deferred_input_.end()) deferred_input_.erase(it);
+    c->deferred_input_queued = false;
+  }
   backend_->forget(c->fd);
   ::close(c->fd);
   clients_.erase(c);
@@ -365,6 +386,8 @@ bool Server::maybe_free(Client* c) {
 // ---- request processing -------------------------------------------------------------
 
 void Server::process_input(Client* c) {
+  c->input_yielded = false;
+  std::size_t processed = 0;
   while (c->rbuf.readable() > 0 && !c->close_after_reply && !c->closing) {
     if (c->parse_need > c->rbuf.readable()) break;  // not enough bytes yet, skip the re-parse
     ParseOut po;
@@ -379,12 +402,53 @@ void Server::process_input(Client* c) {
       c->close_after_reply = true;
       break;
     }
-    if (!argv_.empty()) execute(c);
+    const bool has_command = !argv_.empty();
+    if (has_command) execute(c);
+    ++processed;  // count complete frames too, including empty/no-op requests
     c->rbuf.consume(po.consumed);
     if (c->out.size() >= kOutPauseBytes) {  // client is not reading its replies
       c->paused = true;
       break;
     }
+    if (processed >= cfg_.max_commands_per_event) {
+      if (c->rbuf.readable() > 0) {
+        c->input_yielded = true;
+        ++stats_.input_yields;
+      }
+      break;  // let other ready clients and housekeeping run
+    }
+  }
+}
+
+void Server::queue_deferred_input(Client* c) {
+  if (!c || c->closing || !c->input_yielded || c->deferred_input_queued) return;
+  c->deferred_input_queued = true;
+  deferred_input_.push_back(c);
+}
+
+void Server::service_deferred_input() {
+  // Each client receives at most one command quantum per visit. The queue is
+  // round-robin: a long pipeline cannot starve sockets or other deferred work.
+  for (std::size_t serviced = 0;
+       serviced < kMaxDeferredClientsPerLoop && !deferred_input_.empty(); ++serviced) {
+    Client* c = deferred_input_.front();
+    deferred_input_.pop_front();
+    c->deferred_input_queued = false;
+    if (c->closing || !c->input_yielded) continue;
+    // In-flight I/O owns the relevant buffers. The corresponding completion
+    // will enqueue the client again when it is safe to continue.
+    if (c->recv_inflight || c->send_inflight || pending_out(c) >= kOutResumeBytes) continue;
+
+    process_input(c);
+    if (pending_out(c) > kOutHardBytes) {
+      log_msg(LogLevel::Warning, "client %llu: output buffer limit exceeded, closing",
+              static_cast<unsigned long long>(c->id));
+      close_client(c);
+      continue;
+    }
+    if (!flush_output(c)) continue;  // may close the client after its final reply
+    if (c->input_yielded && pending_out(c) == 0) queue_deferred_input(c);
+    arm_recv(c);
   }
 }
 
@@ -587,14 +651,16 @@ std::string Server::info(std::string_view section) {
             "# Stats\r\ntotal_connections_received:%llu\r\nrejected_connections:%llu\r\n"
             "total_commands_processed:%llu\r\ninstantaneous_ops_per_sec:%llu\r\n"
             "total_net_input_bytes:%llu\r\ntotal_net_output_bytes:%llu\r\n"
-            "expired_keys:%llu\r\nkeyspace_hits:%llu\r\nkeyspace_misses:%llu\r\n\r\n",
+            "event_loop_input_yields:%llu\r\nevent_loop_deferred_clients:%zu\r\nmax_commands_per_event:%zu\r\nexpired_keys:%llu\r\n"
+            "keyspace_hits:%llu\r\nkeyspace_misses:%llu\r\n\r\n",
             static_cast<unsigned long long>(stats_.connections),
             static_cast<unsigned long long>(stats_.rejected),
             static_cast<unsigned long long>(stats_.commands),
             static_cast<unsigned long long>(ops_per_sec_),
             static_cast<unsigned long long>(stats_.bytes_in),
             static_cast<unsigned long long>(stats_.bytes_out),
-            static_cast<unsigned long long>(db_.expired_total),
+            static_cast<unsigned long long>(stats_.input_yields), deferred_input_.size(),
+            cfg_.max_commands_per_event, static_cast<unsigned long long>(db_.expired_total),
             static_cast<unsigned long long>(db_.hits),
             static_cast<unsigned long long>(db_.misses));
   }

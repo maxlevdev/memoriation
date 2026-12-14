@@ -263,6 +263,8 @@ class BasicsTests(Base):
     def test_config_get(self):
         r = self.c.call("CONFIG", "GET", "port")
         self.assertEqual(r, [b"port", str(self.srv.port).encode()])
+        quantum = self.c.call("CONFIG", "GET", "max-commands-per-event")
+        self.assertEqual(quantum, [b"max-commands-per-event", b"128"])
         self.assertEqual(self.c.call("CONFIG", "GET", "nosuchparam"), [])
 
 
@@ -592,6 +594,34 @@ class ProtocolTests(Base):
         for i in range(n):
             self.assertEqual(self.c.reply(), "OK")
             self.assertEqual(self.c.reply(), str(i).encode())
+
+    def test_empty_request_frames_do_not_stall_deferred_input(self):
+        other = self.srv.client()
+        try:
+            self.c.sock.settimeout(5)
+            self.c.send_raw(b"\r\n" * 4097 + encode("PING"))
+            self.assertEqual(other.call("PING"), "PONG")
+            # Empty inline frames have no replies. The trailing PING proves the
+            # deferred client is revisited even though its output queue is empty.
+            self.assertEqual(self.c.reply(), "PONG")
+        finally:
+            other.close()
+
+    def test_large_pipeline_resumes_fairly_across_clients(self):
+        count = 4097  # exceeds the default per-event command quantum many times
+        other = self.srv.client()
+        try:
+            self.c.send_raw(b"".join(encode("PING", i) for i in range(count)))
+            # A second client must receive service before the first pipeline drains.
+            self.assertEqual(other.call("PING"), "PONG")
+            for i in range(count):
+                self.assertEqual(self.c.reply(), str(i).encode())
+            info = self.c.call("INFO", "STATS").decode()
+            self.assertRegex(info, r"event_loop_input_yields:[1-9][0-9]*")
+            self.assertRegex(info, r"event_loop_deferred_clients:[0-9]+")
+            self.assertRegex(info, r"max_commands_per_event:128")
+        finally:
+            other.close()
 
     def test_byte_by_byte_delivery(self):
         data = encode("SET", "slow", "value") + encode("GET", "slow")

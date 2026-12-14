@@ -1,5 +1,6 @@
 #include "snapshot.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -26,6 +27,27 @@ constexpr std::array<u32, 256> make_crc_table() {
   return t;
 }
 constexpr auto kCrcTable = make_crc_table();
+
+bool fsync_parent_directory(const std::string& path, std::string* err) {
+  const std::size_t slash = path.find_last_of('/');
+  const std::string dir = slash == std::string::npos ? "." :
+                          slash == 0 ? "/" : path.substr(0, slash);
+  int flags = O_RDONLY | O_CLOEXEC;
+#ifdef O_DIRECTORY
+  flags |= O_DIRECTORY;
+#endif
+  const int fd = ::open(dir.c_str(), flags);
+  if (fd < 0) {
+    if (err) *err = "cannot open snapshot directory " + dir + ": " + std::strerror(errno);
+    return false;
+  }
+  const bool ok = ::fsync(fd) == 0;
+  const int saved_errno = errno;
+  ::close(fd);
+  if (!ok && err)
+    *err = "cannot fsync snapshot directory " + dir + ": " + std::strerror(saved_errno);
+  return ok;
+}
 
 struct Writer {
   FILE* f;
@@ -121,9 +143,30 @@ u32 crc32_update(u32 crc, const void* data, std::size_t n) {
 
 bool snapshot_save(Db& db, const std::string& path, std::string* err) {
   const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid()));
-  FILE* f = std::fopen(tmp.c_str(), "wb");
-  if (!f) {
+  int file_flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+  file_flags |= O_NOFOLLOW;
+#endif
+  const int fd = ::open(tmp.c_str(), file_flags, 0600);
+  if (fd < 0) {
     if (err) *err = "cannot create " + tmp + ": " + std::strerror(errno);
+    return false;
+  }
+  // Existing snapshots may have been created under a permissive umask; enforce
+  // private permissions on every replacement, not only on first creation.
+  if (::fchmod(fd, 0600) != 0) {
+    const int saved_errno = errno;
+    ::close(fd);
+    ::unlink(tmp.c_str());
+    if (err) *err = "cannot secure " + tmp + ": " + std::strerror(saved_errno);
+    return false;
+  }
+  FILE* f = ::fdopen(fd, "wb");
+  if (!f) {
+    const int saved_errno = errno;
+    ::close(fd);
+    ::unlink(tmp.c_str());
+    if (err) *err = "cannot open stream for " + tmp + ": " + std::strerror(saved_errno);
     return false;
   }
   Writer w{f};
@@ -185,7 +228,9 @@ bool snapshot_save(Db& db, const std::string& path, std::string* err) {
     ::unlink(tmp.c_str());
     return false;
   }
-  return true;
+  // fsync(file) protects contents; fsync(parent) makes the rename durable
+  // across a sudden power loss on filesystems that honour directory fsync.
+  return fsync_parent_directory(path, err);
 }
 
 bool snapshot_load(Db& db, const std::string& path, i64 now, std::size_t* loaded,
@@ -221,6 +266,7 @@ bool snapshot_load(Db& db, const std::string& path, i64 now, std::size_t* loaded
       const u32 computed = r.crc;
       u8 b[4];
       if (r.remaining < 4 || std::fread(b, 1, 4, f) != 4) return fail("truncated checksum");
+      if (r.remaining != 4) return fail("unexpected trailing bytes after checksum");
       u32 stored = static_cast<u32>(b[0]) | static_cast<u32>(b[1]) << 8 |
                    static_cast<u32>(b[2]) << 16 | static_cast<u32>(b[3]) << 24;
       if (stored != computed) return fail("checksum mismatch (snapshot is corrupt)");

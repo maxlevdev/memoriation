@@ -1,11 +1,13 @@
 // Unit tests for the data structures and the wire protocol. No framework:
 // CHECK() records a failure and keeps going, main() returns non-zero if any
 // check failed. Built together with the real library objects.
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <random>
@@ -437,11 +439,20 @@ static void fill_db(Db& db) {
 }
 
 static void test_snapshot_roundtrip() {
-  const std::string path = "/tmp/mnemo-unit-" + std::to_string(::getpid()) + ".snap";
+  const char* tmpdir_env = std::getenv("TMPDIR");
+  const std::string tmpdir = (tmpdir_env && *tmpdir_env) ? tmpdir_env : ".";
+  const std::string path = tmpdir + "/mnemo-unit-" + std::to_string(::getpid()) + ".snap";
   Db src;
   fill_db(src);
   std::string err;
   CHECK(snapshot_save(src, path, &err));
+  struct stat snap_stat {};
+  CHECK(::stat(path.c_str(), &snap_stat) == 0);
+  CHECK((snap_stat.st_mode & 0777) == 0600);
+  CHECK(::chmod(path.c_str(), 0644) == 0);
+  CHECK(snapshot_save(src, path, &err));  // replacement must also restore private mode
+  CHECK(::stat(path.c_str(), &snap_stat) == 0);
+  CHECK((snap_stat.st_mode & 0777) == 0600);
 
   Db dst;
   std::size_t loaded = 0;
@@ -461,9 +472,16 @@ static void test_snapshot_roundtrip() {
   CHECK(z && z->zset().rank("m0") == 0 && z->zset().rank("m99") == 99);
   CHECK(dst.find("gone", 1000) == nullptr);
 
-  // a missing file is not an error; a corrupt one must be rejected
+  // a missing file is not an error; trailing data must not be accepted.
   Db none;
   CHECK(snapshot_load(none, path + ".missing", 0, &loaded, &err) && loaded == 0);
+  FILE* extra = std::fopen(path.c_str(), "ab");
+  CHECK(extra != nullptr);
+  if (extra) { std::fputc('x', extra); std::fclose(extra); }
+  Db tailed;
+  CHECK(!snapshot_load(tailed, path, 1000, &loaded, &err));
+  CHECK(err.find("trailing") != std::string::npos);
+  CHECK(snapshot_save(src, path, &err));  // restore a valid file for corruption tests
   FILE* f = std::fopen(path.c_str(), "r+b");
   CHECK(f != nullptr);
   if (f) {

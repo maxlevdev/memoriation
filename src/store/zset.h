@@ -13,7 +13,7 @@ namespace mnemo {
 
 class ZSet {
  public:
-  static constexpr int kMaxLevel = 32;
+  static constexpr std::size_t kMaxLevel = 32;
 
   struct Node {
     std::string member;
@@ -24,7 +24,7 @@ class ZSet {
       std::size_t span = 0;
     };
     std::unique_ptr<Level[]> level;
-    int nlevel = 0;
+    std::size_t nlevel = 0;
   };
 
   enum class AddResult { Added, Updated, Unchanged };
@@ -52,12 +52,12 @@ class ZSet {
  private:
   Node* insert_node(double score, std::string_view member);
   bool erase_node(double score, std::string_view member);
-  static int random_level();
+  static std::size_t random_level();
 
   Node* header_;
   Node* tail_ = nullptr;
   std::size_t length_ = 0;
-  int level_ = 1;
+  std::size_t level_ = 1;
   Dict<double> dict_;
 };
 

@@ -11,10 +11,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <sys/syscall.h>
 
-#if __has_include(<sys/random.h>)
-#include <sys/random.h>
-#define MNEMO_HAVE_GETRANDOM 1
+#if defined(__linux__) && defined(SYS_getrandom)
+#define MNEMO_HAVE_GETRANDOM_SYSCALL 1
 #endif
 
 namespace mnemo {
@@ -37,13 +37,14 @@ i64 clock_ns(clockid_t id) {
 void fill_entropy(void* p, std::size_t n) {
   auto* d = static_cast<unsigned char*>(p);
   std::size_t off = 0;
-#ifdef MNEMO_HAVE_GETRANDOM
+#ifdef MNEMO_HAVE_GETRANDOM_SYSCALL
   while (off < n) {
-    ssize_t r = getrandom(d + off, n - off, 0);
+    const long r = ::syscall(SYS_getrandom, d + off, n - off, 0);
     if (r < 0) {
       if (errno == EINTR) continue;
       break;
     }
+    if (r == 0) break;
     off += static_cast<std::size_t>(r);
   }
 #endif
